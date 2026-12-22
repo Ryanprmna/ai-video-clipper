@@ -1,0 +1,32 @@
+# Environtment Variable Berisi Data Penting Seperti API Key
+.env
+
+# Virtual environment
+venv/
+
+# Cache Python
+__pycache__/
+*.pyc
+
+# File video dan audio
+*.mp4
+*.mkv
+*.mov
+*.mp3
+*.wav
+
+# Folder kerja & output lokal
+workspace/
+
+# File subtitle & hasil transkrip sementara
+*.ass
+*.srt
+*.vtt
+
+# File konfigurasi editor & OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# PRD AI Agent
+PRD_V01.md
