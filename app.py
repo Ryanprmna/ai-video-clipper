@@ -57,6 +57,7 @@ def _init_session_state() -> None:
     st.session_state.setdefault("sub_outline_color", str(preset["outline_color"]))
     st.session_state.setdefault("sub_margin_v", int(preset["margin_v"]))
     st.session_state.setdefault("sub_words_per_line", 4)
+    st.session_state.setdefault("crop_mode", "center")
 
 
 def _list_input_videos() -> list[Path]:
@@ -463,6 +464,21 @@ def _render_clip_selection_and_render(
             if checked:
                 selected_items.append((idx, clip))
 
+    crop_mode = st.radio(
+        "Mode Crop 9:16",
+        options=["center", "face_track"],
+        format_func=lambda m: (
+            "Center Crop" if m == "center" else "Auto Face-Tracking (Podcast/Solo)"
+        ),
+        horizontal=True,
+        key="crop_mode",
+    )
+    if crop_mode == "face_track":
+        st.caption(
+            "Melacak wajah & pembicara aktif (mulut bergerak) otomatis dengan scene-cut snap & smoothing. "
+            "Saat pertama kali dijalankan, model MediaPipe FaceLandmarker (~3.7 MB) akan diunduh otomatis ke `workspace/temp/models/`."
+        )
+
     render_disabled = selected_video is None or not selected_items
     if st.button(
         f"🎬 Render Klip Terpilih ({len(selected_items)})",
@@ -471,13 +487,14 @@ def _render_clip_selection_and_render(
         disabled=render_disabled,
     ):
         assert selected_video is not None
-        _run_render_batch(selected_video, selected_items, settings)
+        _run_render_batch(selected_video, selected_items, settings, crop_mode)
 
 
 def _run_render_batch(
     selected_video: Path,
     selected_items: list[tuple[int, dict[str, Any]]],
     settings: dict[str, Any],
+    crop_mode: str = "center",
 ) -> None:
     """Membuat file .ass dan merender semua klip terpilih ke workspace/output/."""
     transcript_data: dict[str, Any] | None = st.session_state.get("transcript_data")
@@ -540,10 +557,14 @@ def _run_render_batch(
                 start_t,
                 end_t,
                 ass_path,
+                crop_mode=crop_mode,
                 preset=settings["ffmpeg_preset"],
                 overwrite=settings["overwrite_output"],
             )
 
+            crop_label = (
+                "Auto Face-Tracking" if crop_mode == "face_track" else "Center Crop"
+            )
             st.session_state["rendered_files"].insert(
                 0,
                 {
@@ -552,6 +573,7 @@ def _run_render_batch(
                     "start_time": start_t,
                     "end_time": end_t,
                     "preset_name": settings["preset_name"],
+                    "crop_label": crop_label,
                 },
             )
             succeeded += 1
@@ -590,7 +612,10 @@ def _render_gallery() -> None:
                     video_file = Path(item["path"])
                     dur = max(0.0, float(item["end_time"]) - float(item["start_time"]))
                     st.markdown(f"**{item['title']}**")
-                    st.caption(f"⏱️ {dur:.1f}s • Style: {item['preset_name']}")
+                    crop_info = item.get("crop_label", "Center Crop")
+                    st.caption(
+                        f"⏱️ {dur:.1f}s • Style: {item['preset_name']} • {crop_info}"
+                    )
                     if video_file.is_file():
                         st.video(str(video_file))
                         size_mb = video_file.stat().st_size / (1024 * 1024)

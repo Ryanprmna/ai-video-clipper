@@ -3,6 +3,7 @@
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 from config import (
@@ -17,6 +18,7 @@ from config import (
 )
 
 ALLOWED_AUDIO_BITRATES: frozenset[str] = frozenset({"32k", "48k"})
+ALLOWED_CROP_MODES: frozenset[str] = frozenset({"center", "face_track"})
 ALLOWED_VIDEO_PRESETS: frozenset[str] = frozenset(
     {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
 )
@@ -210,6 +212,146 @@ def build_safe_output_path(
     return _resolve_unique_path(candidate)
 
 
+def _run_ffmpeg_command(
+    command: list[str],
+    context_label: str,
+    target_path: Path,
+) -> None:
+    """Menjalankan perintah FFmpeg dan melempar MediaProcessingError bila gagal."""
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        target_path.unlink(missing_ok=True)
+        raise MediaProcessingError(
+            f"Gagal menjalankan FFmpeg untuk {context_label}: {exc}"
+        ) from exc
+
+    if result.returncode != 0:
+        target_path.unlink(missing_ok=True)
+        stderr_tail = _format_stderr_tail(result.stderr)
+        raise MediaProcessingError(
+            f"FFmpeg gagal saat {context_label} "
+            f"(exit code {result.returncode}).\nDetail:\n{stderr_tail}"
+        )
+
+
+def _render_clip_face_track(
+    ffmpeg_bin: str,
+    source_path: Path,
+    target_path: Path,
+    start_val: float,
+    duration: float,
+    subtitle_path: Path | None,
+    preset: str,
+    crf: int,
+) -> Path:
+    """Memotong klip ke CFR, crop 9:16 via tracker, lalu mux audio asli + subtitle .ass."""
+    from services.tracker import TrackingError, track_and_crop_video
+
+    run_id = uuid.uuid4().hex[:8]
+    temp_cut = TEMP_DIR / f"_tmp_cut_{run_id}.mp4"
+    temp_tracked = TEMP_DIR / f"_tmp_tracked_{run_id}.mp4"
+
+    try:
+        cut_command: list[str] = [
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            f"{start_val:.3f}",
+            "-i",
+            str(source_path),
+            "-t",
+            f"{duration:.3f}",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "18",
+            "-fps_mode",
+            "cfr",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            DEFAULT_VIDEO_AUDIO_BITRATE,
+            str(temp_cut),
+        ]
+        _run_ffmpeg_command(cut_command, f"memotong klip '{source_path.name}'", temp_cut)
+
+        try:
+            track_and_crop_video(
+                temp_cut,
+                temp_tracked,
+                output_width=TARGET_VIDEO_WIDTH,
+                output_height=TARGET_VIDEO_HEIGHT,
+            )
+        except TrackingError as exc:
+            raise MediaProcessingError(str(exc)) from exc
+
+        mux_command: list[str] = [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(temp_tracked),
+            "-i",
+            str(temp_cut),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+        ]
+        if subtitle_path is not None:
+            escaped_ass = escape_ffmpeg_filter_path(subtitle_path)
+            mux_command.extend(["-vf", f"ass='{escaped_ass}'"])
+        mux_command.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                preset,
+                "-crf",
+                str(crf),
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "copy",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(target_path),
+            ]
+        )
+        _run_ffmpeg_command(
+            mux_command,
+            f"menggabungkan audio & subtitle klip '{source_path.name}'",
+            target_path,
+        )
+    finally:
+        temp_cut.unlink(missing_ok=True)
+        temp_tracked.unlink(missing_ok=True)
+
+    if not target_path.exists() or target_path.stat().st_size == 0:
+        target_path.unlink(missing_ok=True)
+        raise MediaProcessingError(
+            f"File video hasil render kosong atau tidak terbuat: {target_path}"
+        )
+
+    return target_path
+
+
 def render_clip(
     video_path: Path | str,
     output_path: Path | str,
@@ -217,11 +359,12 @@ def render_clip(
     end_time: float,
     ass_path: Path | str | None = None,
     *,
+    crop_mode: str = "center",
     preset: str = DEFAULT_VIDEO_PRESET,
     crf: int = DEFAULT_VIDEO_CRF,
     overwrite: bool = False,
 ) -> Path:
-    """Memotong video, center-crop ke 9:16 (1080x1920), dan burn-in subtitle `.ass`.
+    """Memotong video, crop ke 9:16 (1080x1920), dan burn-in subtitle `.ass`.
 
     Args:
         video_path: Path ke file video sumber.
@@ -229,6 +372,7 @@ def render_clip(
         start_time: Waktu mulai klip dalam detik (>= 0).
         end_time: Waktu selesai klip dalam detik (> start_time).
         ass_path: Path file subtitle `.ass` opsional untuk di-burn-in.
+        crop_mode: Mode crop 9:16 (`"center"` atau `"face_track"`).
         preset: Preset encoding x264 ringan (`veryfast` default untuk CPU i5-1035G1).
         crf: Kualitas encoding x264 (0-51, default 23).
         overwrite: Jika False (default) dan `output_path` sudah ada, otomatis
@@ -239,8 +383,8 @@ def render_clip(
 
     Raises:
         FileNotFoundError: Jika video sumber, file `.ass`, atau FFmpeg tidak ditemukan.
-        ValueError: Jika rentang waktu, preset, crf, atau tipe path tidak valid.
-        MediaProcessingError: Jika FFmpeg gagal merender atau output kosong.
+        ValueError: Jika rentang waktu, `crop_mode`, preset, crf, atau tipe path tidak valid.
+        MediaProcessingError: Jika FFmpeg atau face tracker gagal merender / output kosong.
     """
     source_path = Path(video_path)
     if not source_path.exists():
@@ -257,6 +401,12 @@ def render_clip(
             f"end_time ({end_time}) harus lebih besar dari start_time ({start_time})."
         )
     duration = end_val - start_val
+
+    if crop_mode not in ALLOWED_CROP_MODES:
+        allowed = ", ".join(sorted(ALLOWED_CROP_MODES))
+        raise ValueError(
+            f"Mode crop '{crop_mode}' tidak didukung. Gunakan salah satu dari: {allowed}."
+        )
 
     subtitle_path: Path | None = None
     if ass_path is not None:
@@ -287,6 +437,18 @@ def render_clip(
     target_path.parent.mkdir(parents=True, exist_ok=True)
     if not overwrite:
         target_path = _resolve_unique_path(target_path)
+
+    if crop_mode == "face_track":
+        return _render_clip_face_track(
+            ffmpeg_bin=ffmpeg_bin,
+            source_path=source_path,
+            target_path=target_path,
+            start_val=start_val,
+            duration=duration,
+            subtitle_path=subtitle_path,
+            preset=preset,
+            crf=crf,
+        )
 
     filter_parts: list[str] = [
         "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'",
@@ -326,27 +488,7 @@ def render_clip(
         str(target_path),
     ]
 
-    try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except OSError as exc:
-        raise MediaProcessingError(
-            f"Gagal menjalankan FFmpeg untuk merender '{source_path.name}': {exc}"
-        ) from exc
-
-    if result.returncode != 0:
-        target_path.unlink(missing_ok=True)
-        stderr_tail = _format_stderr_tail(result.stderr)
-        raise MediaProcessingError(
-            f"FFmpeg gagal merender klip dari '{source_path.name}' "
-            f"(exit code {result.returncode}).\nDetail:\n{stderr_tail}"
-        )
+    _run_ffmpeg_command(command, f"merender klip dari '{source_path.name}'", target_path)
 
     if not target_path.exists() or target_path.stat().st_size == 0:
         target_path.unlink(missing_ok=True)
