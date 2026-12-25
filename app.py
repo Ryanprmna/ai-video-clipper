@@ -34,6 +34,14 @@ from services.transcriber import (
     TranscriptionError,
     transcribe_audio,
 )
+from services.youtube import (
+    YouTubeDownloadError,
+    download_audio_only,
+    download_video_segments,
+    extract_youtube_id,
+    get_video_info,
+    validate_youtube_url,
+)
 
 VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
@@ -43,7 +51,12 @@ DEFAULT_PRESET_NAME: str = next(iter(SUBTITLE_PRESETS.keys()))
 
 def _init_session_state() -> None:
     """Menginisialisasi state default aplikasi pada st.session_state."""
+    st.session_state.setdefault("source_key", None)
     st.session_state.setdefault("video_path", None)
+    st.session_state.setdefault("input_source_mode", "File Lokal")
+    st.session_state.setdefault("youtube_url", "")
+    st.session_state.setdefault("youtube_cookies_path", "")
+    st.session_state.setdefault("youtube_info", None)
     st.session_state.setdefault("transcript_data", None)
     st.session_state.setdefault("clips", [])
     st.session_state.setdefault("rendered_files", [])
@@ -120,10 +133,16 @@ def _set_all_clip_selections(selected: bool) -> None:
         st.session_state[f"clip_selected_{idx}"] = selected
 
 
-def _reset_video_state(new_video_path: str | None) -> None:
-    """Mereset state analisis & hasil render ketika video sumber berubah."""
-    if new_video_path == st.session_state.get("video_path"):
+def _reset_source_state(
+    new_source_key: str | None,
+    *,
+    new_video_path: str | None = None,
+) -> None:
+    """Mereset state analisis & hasil render ketika sumber video berubah."""
+    if new_source_key == st.session_state.get("source_key"):
+        st.session_state["video_path"] = new_video_path
         return
+    st.session_state["source_key"] = new_source_key
     st.session_state["video_path"] = new_video_path
     st.session_state["transcript_data"] = None
     st.session_state["clips"] = []
@@ -281,91 +300,241 @@ def _render_sidebar() -> dict[str, Any]:
     }
 
 
-def _render_video_selector(num_clips: int) -> Path | None:
-    """Merender bagian 1: pemilihan file video lokal dari workspace/input atau path manual."""
+def _render_video_selector(num_clips: int) -> dict[str, Any]:
+    """Merender bagian 1: pemilihan sumber input (File Lokal atau Link YouTube)."""
     st.subheader("1. Pilih Video Sumber")
-    source_mode = st.radio(
-        "Sumber Video",
-        options=["Pilih dari workspace/input/", "Masukkan path lokal manual"],
+    input_mode = st.radio(
+        "Sumber Input",
+        options=["File Lokal", "Link YouTube"],
         horizontal=True,
+        key="input_source_mode",
         label_visibility="collapsed",
     )
 
-    selected_video: Path | None = None
+    if input_mode == "File Lokal":
+        source_mode = st.radio(
+            "Lokasi File Lokal",
+            options=["Pilih dari workspace/input/", "Masukkan path lokal manual"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
 
-    if source_mode == "Pilih dari workspace/input/":
-        col_sel, col_ref = st.columns([5, 1])
-        with col_ref:
-            if st.button("🔄 Refresh", width="stretch"):
-                st.rerun()
+        selected_video: Path | None = None
+        if source_mode == "Pilih dari workspace/input/":
+            col_sel, col_ref = st.columns([5, 1])
+            with col_ref:
+                if st.button("🔄 Refresh", width="stretch"):
+                    st.rerun()
 
-        input_videos = _list_input_videos()
-        with col_sel:
-            if not input_videos:
-                st.info(
-                    f"Belum ada file video di `{INPUT_DIR}`. "
-                    "Salin file video (.mp4/.mkv/.mov) ke folder tersebut atau gunakan opsi path manual."
-                )
-            else:
-                labels = {
-                    f"{p.name} ({p.stat().st_size / (1024 * 1024):.1f} MB)": p
-                    for p in input_videos
-                }
-                chosen_label = st.selectbox(
-                    "File Video di workspace/input/",
-                    options=list(labels.keys()),
-                    label_visibility="collapsed",
-                )
-                selected_video = labels[chosen_label]
-    else:
-        raw_path = st.text_input(
-            "Path File Video Lokal",
-            placeholder=r"Contoh: D:\Videos\podcast_panjang.mp4",
-            help="Masukkan path file lokal langsung agar tidak menduplikasi file besar lewat browser.",
-        ).strip()
-        if raw_path:
-            cleaned = raw_path.strip('"').strip("'")
-            candidate = Path(cleaned)
-            if candidate.exists() and candidate.is_file():
-                selected_video = candidate
-            else:
-                st.error(f"File video tidak ditemukan atau bukan file valid: `{cleaned}`")
+            input_videos = _list_input_videos()
+            with col_sel:
+                if not input_videos:
+                    st.info(
+                        f"Belum ada file video di `{INPUT_DIR}`. "
+                        "Salin file video (.mp4/.mkv/.mov) ke folder tersebut atau gunakan opsi path manual."
+                    )
+                else:
+                    labels = {
+                        f"{p.name} ({p.stat().st_size / (1024 * 1024):.1f} MB)": p
+                        for p in input_videos
+                    }
+                    chosen_label = st.selectbox(
+                        "File Video di workspace/input/",
+                        options=list(labels.keys()),
+                        label_visibility="collapsed",
+                    )
+                    selected_video = labels[chosen_label]
+        else:
+            raw_path = st.text_input(
+                "Path File Video Lokal",
+                placeholder=r"Contoh: D:\Videos\podcast_panjang.mp4",
+                help="Masukkan path file lokal langsung agar tidak menduplikasi file besar lewat browser.",
+            ).strip()
+            if raw_path:
+                cleaned = raw_path.strip('"').strip("'")
+                candidate = Path(cleaned)
+                if candidate.exists() and candidate.is_file():
+                    selected_video = candidate
+                else:
+                    st.error(f"File video tidak ditemukan atau bukan file valid: `{cleaned}`")
 
-    _reset_video_state(str(selected_video.resolve()) if selected_video is not None else None)
+        resolved_local = str(selected_video.resolve()) if selected_video is not None else None
+        _reset_source_state(
+            f"local:{resolved_local}" if resolved_local else None,
+            new_video_path=resolved_local,
+        )
 
-    if selected_video is not None:
-        size_mb = selected_video.stat().st_size / (1024 * 1024)
-        transcript_cache = TEMP_DIR / f"{selected_video.stem}_transcript.json"
-        clips_cache = TEMP_DIR / f"{selected_video.stem}_clips_{num_clips}.json"
-        cache_badges = []
-        if transcript_cache.is_file():
-            cache_badges.append("cache transkrip tersedia")
-        if clips_cache.is_file():
-            cache_badges.append(f"cache {num_clips} klip tersedia")
-        badge_text = f" • {' & '.join(cache_badges)}" if cache_badges else ""
-        st.caption(f"📄 **{selected_video.name}** ({size_mb:.1f} MB){badge_text}")
-
-    return selected_video
-
-
-def _run_analysis_pipeline(selected_video: Path, settings: dict[str, Any]) -> None:
-    """Menjalankan pipeline ekstrak audio -> transkripsi Groq -> analisis klip AI."""
-    audio_path = TEMP_DIR / f"{selected_video.stem}.mp3"
-    transcript_cache = TEMP_DIR / f"{selected_video.stem}_transcript.json"
-    num_clips = settings["num_clips"]
-    clips_cache = TEMP_DIR / f"{selected_video.stem}_clips_{num_clips}.json"
-
-    with st.status("Memulai proses ekstrak & analisis AI...", expanded=True) as status:
-        try:
+        if selected_video is not None:
+            size_mb = selected_video.stat().st_size / (1024 * 1024)
+            transcript_cache = TEMP_DIR / f"{selected_video.stem}_transcript.json"
+            clips_cache = TEMP_DIR / f"{selected_video.stem}_clips_{num_clips}.json"
+            cache_badges = []
             if transcript_cache.is_file():
-                st.write(
-                    f"ℹ️ Cache transkrip ditemukan (`{transcript_cache.name}`), melewati ekstraksi audio."
-                )
+                cache_badges.append("cache transkrip tersedia")
+            if clips_cache.is_file():
+                cache_badges.append(f"cache {num_clips} klip tersedia")
+            badge_text = f" • {' & '.join(cache_badges)}" if cache_badges else ""
+            st.caption(f"📄 **{selected_video.name}** ({size_mb:.1f} MB){badge_text}")
+
+        return {
+            "mode": "local",
+            "ready": selected_video is not None,
+            "local_path": selected_video,
+            "youtube_url": None,
+            "youtube_info": None,
+        }
+
+    # Mode Link YouTube
+    col_url, col_check = st.columns([5, 1.3])
+    with col_url:
+        raw_url = st.text_input(
+            "Link YouTube",
+            placeholder="https://www.youtube.com/watch?v=... atau https://youtu.be/...",
+            key="youtube_url",
+            label_visibility="collapsed",
+        ).strip()
+    with col_check:
+        check_clicked = st.button("🔍 Cek Video", width="stretch")
+
+    with st.expander("🍪 Autentikasi YouTube (Opsional — jika muncul 'not a bot')"):
+        raw_cookies = st.text_input(
+            "Path file cookies.txt (opsional)",
+            key="youtube_cookies_path",
+            placeholder=r"Contoh: D:\cookies\youtube_cookies.txt",
+            help="Ekspor cookies YouTube dalam format Netscape (.txt) jika YouTube meminta verifikasi anti-bot.",
+        ).strip()
+    cookies_file: str | None = raw_cookies or None
+
+    valid_url: str | None = None
+    video_id: str | None = None
+    if raw_url:
+        try:
+            valid_url = validate_youtube_url(raw_url)
+            video_id = extract_youtube_id(valid_url)
+        except ValueError as exc:
+            st.error(str(exc))
+
+    yt_info: dict[str, Any] | None = st.session_state.get("youtube_info")
+    if yt_info is not None and yt_info.get("id") != video_id:
+        yt_info = None
+        st.session_state["youtube_info"] = None
+
+    if check_clicked:
+        if not valid_url:
+            if not raw_url:
+                st.warning("Masukkan link YouTube terlebih dahulu.")
+        else:
+            with st.spinner("Mengambil metadata video YouTube..."):
+                try:
+                    fetched = get_video_info(valid_url, cookies_file=cookies_file)
+                    fetched["input_url"] = valid_url
+                    st.session_state["youtube_info"] = fetched
+                    yt_info = fetched
+                    video_id = str(fetched["id"])
+                except (FileNotFoundError, ValueError, YouTubeDownloadError) as exc:
+                    st.session_state["youtube_info"] = None
+                    yt_info = None
+                    st.error(str(exc))
+
+    _reset_source_state(
+        f"yt:{video_id}" if video_id else None,
+        new_video_path=None,
+    )
+
+    if yt_info is not None:
+        col_thumb, col_meta = st.columns([1.4, 3.6])
+        with col_thumb:
+            if yt_info.get("thumbnail"):
+                st.image(yt_info["thumbnail"], width="stretch")
+        with col_meta:
+            st.markdown(f"**{yt_info['title']}**")
+            meta_parts = []
+            if yt_info.get("channel"):
+                meta_parts.append(yt_info["channel"])
+            if yt_info.get("duration", 0) > 0:
+                meta_parts.append(f"⏱️ {_format_mmss(yt_info['duration'])}")
+            if meta_parts:
+                st.caption(" • ".join(meta_parts))
+
+            stem = f"yt_{yt_info['id']}"
+            transcript_cache = TEMP_DIR / f"{stem}_transcript.json"
+            clips_cache = TEMP_DIR / f"{stem}_clips_{num_clips}.json"
+            cache_badges = []
+            if transcript_cache.is_file():
+                cache_badges.append("cache transkrip tersedia")
+            if clips_cache.is_file():
+                cache_badges.append(f"cache {num_clips} klip tersedia")
+            if cache_badges:
+                st.caption(f"💾 {' & '.join(cache_badges)}")
+    elif valid_url:
+        st.caption(
+            "💡 Klik **Cek Video** untuk melihat judul & thumbnail, atau langsung klik **Proses & Analisis AI**."
+        )
+
+    return {
+        "mode": "youtube",
+        "ready": valid_url is not None,
+        "local_path": None,
+        "youtube_url": valid_url,
+        "youtube_info": yt_info,
+        "cookies_file": cookies_file,
+    }
+
+
+def _run_analysis_pipeline(source_ctx: dict[str, Any], settings: dict[str, Any]) -> None:
+    """Menjalankan pipeline (ekstrak/unduh audio ringan -> Groq Whisper -> analisis klip AI)."""
+    num_clips = settings["num_clips"]
+
+    with st.status("Memulai proses & analisis AI...", expanded=True) as status:
+        try:
+            if source_ctx["mode"] == "local":
+                selected_video: Path = source_ctx["local_path"]
+                audio_path = TEMP_DIR / f"{selected_video.stem}.mp3"
+                transcript_cache = TEMP_DIR / f"{selected_video.stem}_transcript.json"
+                clips_cache = TEMP_DIR / f"{selected_video.stem}_clips_{num_clips}.json"
+
+                if transcript_cache.is_file():
+                    st.write(
+                        f"ℹ️ Cache transkrip ditemukan (`{transcript_cache.name}`), melewati ekstraksi audio."
+                    )
+                else:
+                    st.write(
+                        "1/3 Mengekstrak audio ringan (.mp3 mono 16kHz 32k) dengan FFmpeg..."
+                    )
+                    audio_path = extract_audio(selected_video, audio_path)
+                    audio_mb = audio_path.stat().st_size / (1024 * 1024)
+                    st.write(f"✅ Audio siap: `{audio_path.name}` ({audio_mb:.2f} MB)")
             else:
-                st.write("1/3 Mengekstrak audio ringan (.mp3 mono 16kHz 32k) dengan FFmpeg...")
-                audio_path = extract_audio(selected_video, audio_path)
-                audio_mb = audio_path.stat().st_size / (1024 * 1024)
-                st.write(f"✅ Audio siap: `{audio_path.name}` ({audio_mb:.2f} MB)")
+                yt_url: str = source_ctx["youtube_url"]
+                yt_info: dict[str, Any] | None = source_ctx["youtube_info"]
+                cookies_file: str | None = source_ctx.get("cookies_file")
+                if yt_info is None:
+                    st.write("ℹ️ Mengambil metadata video YouTube...")
+                    yt_info = get_video_info(yt_url, cookies_file=cookies_file)
+                    yt_info["input_url"] = yt_url
+                    st.session_state["youtube_info"] = yt_info
+                    st.session_state["source_key"] = f"yt:{yt_info['id']}"
+
+                stem = f"yt_{yt_info['id']}"
+                audio_path = TEMP_DIR / f"{stem}.mp3"
+                transcript_cache = TEMP_DIR / f"{stem}_transcript.json"
+                clips_cache = TEMP_DIR / f"{stem}_clips_{num_clips}.json"
+
+                if transcript_cache.is_file():
+                    st.write(
+                        f"ℹ️ Cache transkrip ditemukan (`{transcript_cache.name}`), melewati unduhan audio."
+                    )
+                else:
+                    st.write(
+                        f"1/3 Mengunduh audio saja dari **{yt_info['title']}** (tanpa video penuh)..."
+                    )
+                    audio_path = download_audio_only(
+                        yt_url,
+                        audio_path,
+                        cookies_file=cookies_file,
+                    )
+                    audio_mb = audio_path.stat().st_size / (1024 * 1024)
+                    st.write(f"✅ Audio ringan siap: `{audio_path.name}` ({audio_mb:.2f} MB)")
 
             st.write("2/3 Memproses transkripsi word-level via Groq Whisper...")
             transcript_data = transcribe_audio(
@@ -398,6 +567,7 @@ def _run_analysis_pipeline(selected_video: Path, settings: dict[str, Any]) -> No
         except (
             FileNotFoundError,
             ValueError,
+            YouTubeDownloadError,
             MediaProcessingError,
             TranscriptionError,
             AnalysisError,
@@ -410,7 +580,7 @@ def _run_analysis_pipeline(selected_video: Path, settings: dict[str, Any]) -> No
 
 
 def _render_clip_selection_and_render(
-    selected_video: Path | None,
+    source_ctx: dict[str, Any],
     settings: dict[str, Any],
 ) -> None:
     """Merender bagian 3: kurasi kandidat klip, pilih klip, dan jalankan render FFmpeg."""
@@ -479,27 +649,37 @@ def _render_clip_selection_and_render(
             "Saat pertama kali dijalankan, model MediaPipe FaceLandmarker (~3.7 MB) akan diunduh otomatis ke `workspace/temp/models/`."
         )
 
-    render_disabled = selected_video is None or not selected_items
+    render_disabled = (not source_ctx["ready"]) or (not selected_items)
     if st.button(
         f"🎬 Render Klip Terpilih ({len(selected_items)})",
         type="primary",
         width="stretch",
         disabled=render_disabled,
     ):
-        assert selected_video is not None
-        _run_render_batch(selected_video, selected_items, settings, crop_mode)
+        _run_render_batch(source_ctx, selected_items, settings, crop_mode)
 
 
 def _run_render_batch(
-    selected_video: Path,
+    source_ctx: dict[str, Any],
     selected_items: list[tuple[int, dict[str, Any]]],
     settings: dict[str, Any],
     crop_mode: str = "center",
 ) -> None:
     """Membuat file .ass dan merender semua klip terpilih ke workspace/output/."""
+    is_youtube = source_ctx["mode"] == "youtube"
+    yt_url: str | None = source_ctx.get("youtube_url")
+    yt_info: dict[str, Any] | None = source_ctx.get("youtube_info")
+    local_video: Path | None = source_ctx.get("local_path")
+
+    if is_youtube:
+        video_id = str(yt_info["id"]) if yt_info else "youtube"
+        transcript_cache = TEMP_DIR / f"yt_{video_id}_transcript.json"
+    else:
+        assert local_video is not None
+        transcript_cache = TEMP_DIR / f"{local_video.stem}_transcript.json"
+
     transcript_data: dict[str, Any] | None = st.session_state.get("transcript_data")
     if transcript_data is None:
-        transcript_cache = TEMP_DIR / f"{selected_video.stem}_transcript.json"
         if transcript_cache.is_file():
             try:
                 transcript_data = load_transcript(transcript_cache)
@@ -509,7 +689,7 @@ def _run_render_batch(
                 return
         else:
             st.error(
-                "Data transkrip tidak tersedia. Jalankan tombol 'Ekstrak & Analisis AI' terlebih dahulu."
+                "Data transkrip tidak tersedia. Jalankan tombol 'Proses & Analisis AI' terlebih dahulu."
             )
             return
 
@@ -518,70 +698,132 @@ def _run_render_batch(
     progress_bar = st.progress(0.0, text="Menyiapkan render klip...")
     status_box = st.empty()
 
+    # Pada mode YouTube, unduh semua segmen terpilih dalam 1 sesi yt-dlp (anti-bot & hemat request)
+    downloaded_segments: list[Path] = []
+    if is_youtube:
+        assert yt_url is not None
+        yt_id = str(yt_info["id"]) if yt_info else "yt"
+        segment_specs = [
+            (
+                float(clip["start_time"]),
+                float(clip["end_time"]),
+                f"yt_{yt_id}_clip_{orig_idx + 1:02d}",
+            )
+            for orig_idx, clip in selected_items
+        ]
+        status_box.info(
+            f"Mengunduh {total} segmen klip terpilih dari YouTube dalam 1 sesi (hemat request)..."
+        )
+        try:
+            downloaded_segments = download_video_segments(
+                yt_url,
+                segment_specs,
+                cookies_file=source_ctx.get("cookies_file"),
+            )
+        except (FileNotFoundError, ValueError, YouTubeDownloadError, OSError) as exc:
+            status_box.empty()
+            progress_bar.empty()
+            st.error(str(exc))
+            return
+
     succeeded = 0
     failed = 0
 
-    for step, (orig_idx, clip) in enumerate(selected_items, start=1):
-        title = str(clip["title"])
-        start_t = float(clip["start_time"])
-        end_t = float(clip["end_time"])
-        status_box.info(f"[{step}/{total}] Merender: **{title}**...")
-
-        try:
-            ass_path = build_safe_output_path(
-                TEMP_DIR,
-                title,
-                prefix=f"clip_{orig_idx + 1:02d}",
-                ext=".ass",
-                overwrite=True,
-            )
-            generate_ass_subtitle(
-                words,
-                start_t,
-                end_t,
-                ass_path,
-                settings["style"],
-                words_per_line=settings["words_per_line"],
+    try:
+        for step, (orig_idx, clip) in enumerate(selected_items, start=1):
+            title = str(clip["title"])
+            start_t = float(clip["start_time"])
+            end_t = float(clip["end_time"])
+            clip_duration = max(0.1, end_t - start_t)
+            segment_path: Path | None = (
+                downloaded_segments[step - 1] if is_youtube else None
             )
 
-            mp4_path = build_safe_output_path(
-                OUTPUT_DIR,
-                title,
-                prefix=f"clip_{orig_idx + 1:02d}",
-                ext=".mp4",
-                overwrite=settings["overwrite_output"],
-            )
-            rendered_path = render_clip(
-                selected_video,
-                mp4_path,
-                start_t,
-                end_t,
-                ass_path,
-                crop_mode=crop_mode,
-                preset=settings["ffmpeg_preset"],
-                overwrite=settings["overwrite_output"],
-            )
+            try:
+                ass_path = build_safe_output_path(
+                    TEMP_DIR,
+                    title,
+                    prefix=f"clip_{orig_idx + 1:02d}",
+                    ext=".ass",
+                    overwrite=True,
+                )
+                # Offset timestamp subtitle selalu dimulai dari detik 0.0 relatif terhadap start_t
+                generate_ass_subtitle(
+                    words,
+                    start_t,
+                    end_t,
+                    ass_path,
+                    settings["style"],
+                    words_per_line=settings["words_per_line"],
+                )
 
-            crop_label = (
-                "Auto Face-Tracking" if crop_mode == "face_track" else "Center Crop"
-            )
-            st.session_state["rendered_files"].insert(
-                0,
-                {
-                    "title": title,
-                    "path": str(rendered_path),
-                    "start_time": start_t,
-                    "end_time": end_t,
-                    "preset_name": settings["preset_name"],
-                    "crop_label": crop_label,
-                },
-            )
-            succeeded += 1
-        except (FileNotFoundError, ValueError, MediaProcessingError, OSError) as exc:
-            failed += 1
-            st.error(f"Gagal merender klip #{orig_idx + 1} (**{title}**): {exc}")
+                mp4_path = build_safe_output_path(
+                    OUTPUT_DIR,
+                    title,
+                    prefix=f"clip_{orig_idx + 1:02d}",
+                    ext=".mp4",
+                    overwrite=settings["overwrite_output"],
+                )
 
-        progress_bar.progress(step / total, text=f"Selesai memproses {step}/{total} klip.")
+                status_box.info(f"[{step}/{total}] Merender: **{title}**...")
+                if is_youtube:
+                    assert segment_path is not None
+                    # File segmen sudah mulai dari detik 0.0 sehingga selaras dengan subtitle .ass
+                    rendered_path = render_clip(
+                        segment_path,
+                        mp4_path,
+                        0.0,
+                        clip_duration,
+                        ass_path,
+                        crop_mode=crop_mode,
+                        preset=settings["ffmpeg_preset"],
+                        overwrite=settings["overwrite_output"],
+                    )
+                else:
+                    assert local_video is not None
+                    rendered_path = render_clip(
+                        local_video,
+                        mp4_path,
+                        start_t,
+                        end_t,
+                        ass_path,
+                        crop_mode=crop_mode,
+                        preset=settings["ffmpeg_preset"],
+                        overwrite=settings["overwrite_output"],
+                    )
+
+                crop_label = (
+                    "Auto Face-Tracking" if crop_mode == "face_track" else "Center Crop"
+                )
+                st.session_state["rendered_files"].insert(
+                    0,
+                    {
+                        "title": title,
+                        "path": str(rendered_path),
+                        "start_time": start_t,
+                        "end_time": end_t,
+                        "preset_name": settings["preset_name"],
+                        "crop_label": crop_label,
+                    },
+                )
+                succeeded += 1
+            except (
+                FileNotFoundError,
+                ValueError,
+                YouTubeDownloadError,
+                MediaProcessingError,
+                OSError,
+            ) as exc:
+                failed += 1
+                st.error(f"Gagal merender klip #{orig_idx + 1} (**{title}**): {exc}")
+            finally:
+                if segment_path is not None:
+                    segment_path.unlink(missing_ok=True)
+
+            progress_bar.progress(step / total, text=f"Selesai memproses {step}/{total} klip.")
+    finally:
+        for leftover_seg in downloaded_segments:
+            leftover_seg.unlink(missing_ok=True)
 
     status_box.empty()
     if failed == 0:
@@ -655,23 +897,22 @@ def main() -> None:
 
     st.title("🎬 Clipper Tools")
     st.caption(
-        "Ubah video panjang menjadi draft klip vertikal 9:16 dengan subtitle dinamis per kata (v0.1)."
+        "Ubah video lokal atau link YouTube menjadi draft klip vertikal 9:16 dengan subtitle dinamis & Auto Face-Tracking (v0.2)."
     )
 
-    selected_video = _render_video_selector(settings["num_clips"])
+    source_ctx = _render_video_selector(settings["num_clips"])
 
     st.divider()
-    st.subheader("2. Ekstrak & Analisis AI")
+    st.subheader("2. Proses & Analisis AI")
     if st.button(
-        "🚀 Ekstrak & Analisis AI",
+        "🚀 Proses & Analisis AI",
         type="primary",
         width="stretch",
-        disabled=selected_video is None,
+        disabled=not source_ctx["ready"],
     ):
-        assert selected_video is not None
-        _run_analysis_pipeline(selected_video, settings)
+        _run_analysis_pipeline(source_ctx, settings)
 
-    _render_clip_selection_and_render(selected_video, settings)
+    _render_clip_selection_and_render(source_ctx, settings)
     _render_gallery()
 
 
